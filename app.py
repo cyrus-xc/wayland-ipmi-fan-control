@@ -12,8 +12,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QPointF, QRectF, QThread, Signal, QLockFile, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QSystemTrayIcon, QMenu, QMessageBox)
-from core import STATE, DEFAULT, save_json, validate
+    QLabel, QPushButton, QSystemTrayIcon, QMenu, QMessageBox, QDoubleSpinBox)
+from core import STATE, DEFAULT, save_json, validate, HARDWARE, redistribute_weights
 from ipmi_client import request
 
 
@@ -112,7 +112,7 @@ class Curve(QWidget):
         i, r = self.selected, self.area()
         t = round((event.position().x() - r.left()) / r.width() * 110)
         d = round((r.bottom() - event.position().y()) / r.height() * 100)
-        lo = self.points[i - 1] if i else [-1, 30]
+        lo = self.points[i - 1] if i else [-1, 0]
         hi = self.points[i + 1] if i + 1 < len(self.points) else [91, 100]
         self.points[i] = [max(lo[0] + 1, min(hi[0] - 1, t)), 100 if i == len(self.points) - 1 else max(lo[1], min(hi[1], d))]
         self.changed.emit()
@@ -141,11 +141,27 @@ class Window(QWidget):
                 config_error = str(error)
         self.setStyleSheet('QWidget { background:#182231; color:#e2e8f0; font-size:13px; } QPushButton { background:#2b4056; padding:8px 14px; border-radius:5px; } QPushButton:disabled {color:#64748b;} ')
         layout = QVBoxLayout(self)
-        title = QLabel('CPU / GPU 最高温度 → 风扇曲线')
+        title = QLabel('CPU / GPU 加权温度 → 风扇曲线')
         title.setStyleSheet('font-size:20px;font-weight:600;')
         layout.addWidget(title)
         self.temperatures = QLabel('正在读取温度…')
         layout.addWidget(self.temperatures)
+        self.weights = dict(self.config['weights'])
+        self.weight_inputs = {}
+        weights_row = QHBoxLayout()
+        for hardware in HARDWARE:
+            weights_row.addWidget(QLabel(hardware))
+            field = QDoubleSpinBox()
+            field.setRange(0, 100)
+            field.setDecimals(2)
+            field.setSuffix('%')
+            field.setValue(self.weights[hardware])
+            field.valueChanged.connect(lambda value, key=hardware: self.change_weight(key, value))
+            self.weight_inputs[hardware] = field
+            weights_row.addWidget(field)
+        layout.addLayout(weights_row)
+        weights_note = QLabel('调整一项，其余项平均分摊；达到 0% 后由剩余项分摊。总计 100%。')
+        layout.addWidget(weights_note)
         self.curve = Curve(self.config['points'])
         layout.addWidget(self.curve)
         self.dirty = QLabel('控制全部 CPU / SYS 风扇；拖动温度点后点击保存并应用。')
@@ -165,7 +181,7 @@ class Window(QWidget):
         self.rpm = QLabel('正在读取实际风扇转速…')
         self.rpm.setWordWrap(True)
         layout.addWidget(self.rpm)
-        note = QLabel('全部风扇共用最高温度曲线。最高档使用实测正常的 99% 硬件值。\n后台服务开机启动；退出托盘或关闭窗口后仍会继续调速。')
+        note = QLabel('全部风扇共用加权温度曲线；单个传感器 ≥90°C 仍全速保护。最高档使用实测正常的 99% 硬件值。\n后台服务开机启动；退出托盘或关闭窗口后仍会继续调速。')
         note.setStyleSheet('color:#a3b3c6;font-size:12px;')
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -191,8 +207,20 @@ class Window(QWidget):
         if '--tray' not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable():
             self.show()
 
+    def show_weights(self):
+        for key, field in self.weight_inputs.items():
+            field.blockSignals(True)
+            field.setValue(self.weights[key])
+            field.blockSignals(False)
+
+    def change_weight(self, hardware, value):
+        self.weights = redistribute_weights(self.weights, hardware, value)
+        self.show_weights()
+        self.initial_curve = False
+        self.dirty.setText('权重有未保存的修改')
+
     def settings(self):
-        config = {'points': copy.deepcopy(self.curve.points)}
+        config = {'points': copy.deepcopy(self.curve.points), 'weights': dict(self.weights)}
         validate(config)
         return config
 
@@ -210,24 +238,27 @@ class Window(QWidget):
         config = self.save()
         if config is not None:
             self.status.setText('正在通过本机 IPMI 应用曲线…')
-            self.worker.send('apply', {'points': config['points']})
+            self.worker.send('apply', config)
 
     def refresh(self, state):
         if self.initial_curve and 'points' in state:
             self.curve.points = copy.deepcopy(state['points'])
+            self.weights = dict(state['weights'])
+            self.show_weights()
             self.initial_curve = False
             self.curve.update()
         self.status.setText(state['message'])
         self.status.setStyleSheet('color:#f4ba62;' if state.get('error') else 'color:#52d6bb;')
-        if 'cpu' in state:
-            highest = max(state['cpu'], state['gpu'])
+        if 'temperatures' in state:
+            temperature = state['policy_temperature']
             duty = state.get('duty')
             mode = f'IPMI 占空比 {duty}%' if state.get('enabled') and duty is not None else '主板自动调速'
-            self.temperatures.setText(f'CPU {state["cpu"]:.1f}°C    GPU {state["gpu"]:.1f}°C    最高 {highest:.1f}°C    {mode}')
+            self.temperatures.setText('    '.join(f'{key} {value:.1f}°C' for key, value in state['temperatures'].items())
+                                      + f'\n策略温度 {temperature:.1f}°C    {mode}')
             self.temperatures.setToolTip('\n'.join(f'{name}: {temp:.1f}°C' for name, temp in state['sensors']))
-            self.curve.live = highest
+            self.curve.live = temperature
             self.curve.update()
-            self.tray.setToolTip(f'风扇控制 · {highest:.1f}°C · {mode}')
+            self.tray.setToolTip(f'风扇控制 · {temperature:.1f}°C · {mode}')
         if state.get('rpm'):
             self.rpm.setText('实际风扇转速：\n' + state['rpm'])
         if state.get('rpm_error'):

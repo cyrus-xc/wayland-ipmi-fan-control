@@ -8,7 +8,7 @@ import socket
 import struct
 import time
 import subprocess
-from core import DEFAULT, validate, duty_at, sample_temperatures, save_json
+from core import DEFAULT, validate, duty_at, sample_temperatures, save_json, policy_temperature
 
 CONFIG = Path('/var/lib/gigabyte-fan-control/config.json')
 SOCKET = '/run/gigabyte-fan-control/control.sock'
@@ -24,8 +24,8 @@ def ipmi(*args):
 
 def set_duty(duty):
     """Apply the same duty to every CPU and SYS fan sensor on this board."""
-    if type(duty) is not int or not 30 <= duty <= 100:
-        raise ValueError('占空比必须为 30–100 的整数')
+    if type(duty) is not int or not 0 <= duty <= 100:
+        raise ValueError('占空比必须为 0–100 的整数')
     # Firmware 12.50.09 drops CPU fan RPM at 0xff; 0xfc reaches 6600 RPM.
     pwm = min(252, (duty * 255 + 50) // 100)
     for fan_id in range(0xb8, 0xbe):
@@ -55,7 +55,7 @@ class Controller:
     def command(self, request):
         action = request.get('action')
         if action == 'apply':
-            config = {'points': request['points'], 'enabled': True}
+            config = {'points': request['points'], 'weights': request['weights'], 'enabled': True}
             validate(config)
             reading = sample_temperatures()
             self.expected = {name for name, _ in reading['sensors']}
@@ -71,7 +71,7 @@ class Controller:
             self.state.update(enabled=False, duty=None, error=None, message='已发送恢复主板自动调速命令')
         elif action != 'status':
             raise ValueError('不支持的操作')
-        return {**self.state, 'points': self.config['points']}
+        return {**self.state, 'points': self.config['points'], 'weights': self.config['weights']}
 
     def tick(self):
         now = time.monotonic()
@@ -81,9 +81,11 @@ class Controller:
             if self.expected and not self.expected <= names:
                 raise ValueError('CPU/GPU 传感器消失')
             self.expected = names
-            self.state.update(reading, sampled_at=time.time())
+            temperature = policy_temperature(reading['temperatures'], self.config['weights'])
+            self.state.update(reading, policy_temperature=temperature, sampled_at=time.time())
             if self.config['enabled']:
-                target = duty_at(self.config['points'], max(reading['cpu'], reading['gpu']))
+                target = (100 if max(v for _, v in reading['sensors']) >= 90
+                          else duty_at(self.config['points'], temperature))
                 if self.duty is not None and target < self.duty:
                     target = self.duty if now - self.last_down < 10 else max(target, self.duty - 5)
                 if target != self.duty or now - self.refresh_time >= 5:

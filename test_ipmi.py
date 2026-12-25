@@ -20,7 +20,7 @@ class Tests(unittest.TestCase):
 
     def test_invalid_duty_never_sends_command(self):
         with patch('ipmi_daemon.ipmi') as run:
-            for duty in (0,29,101,True,50.5):
+            for duty in (-1,101,True,50.5):
                 with self.assertRaises(ValueError): set_duty(duty)
             run.assert_not_called()
 
@@ -41,12 +41,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.duty,100)
         self.assertIsNotNone(c.state['error'])
 
-    def test_all_fans_follow_highest_temperature(self):
+    def test_all_fans_follow_weighted_temperature(self):
         c=self.controller()
-        reading={'cpu':50,'gpu':90,'sensors':[('cpu',50),('gpu',90)]}
+        reading={'temperatures':dict(zip(('CPU0','CPU1','GPU0','GPU1'), (40,50,60,70))),
+                 'sensors':[('cpu0',40),('cpu1',50),('gpu0',60),('gpu1',70)]}
+        with patch('ipmi_daemon.sample_temperatures',return_value=reading), patch('ipmi_daemon.set_duty') as duty, patch('ipmi_daemon.ipmi',return_value='RPM'):
+            c.tick()
+        duty.assert_called_once_with(59)
+        self.assertEqual(c.state['policy_temperature'],55)
+
+    def test_zero_weight_hot_sensor_still_forces_full_speed(self):
+        c=self.controller()
+        c.config['weights'] = dict(CPU0=0, CPU1=100, GPU0=0, GPU1=0)
+        reading={'temperatures':dict(CPU0=95,CPU1=40,GPU0=40,GPU1=40),
+                 'sensors':[('cpu0',95),('cpu1',40),('gpu0',40),('gpu1',40)]}
         with patch('ipmi_daemon.sample_temperatures',return_value=reading), patch('ipmi_daemon.set_duty') as duty, patch('ipmi_daemon.ipmi',return_value='RPM'):
             c.tick()
         duty.assert_called_once_with(100)
+
+    def test_apply_persists_weights_and_status_returns_them(self):
+        c = self.controller()
+        weights = dict(CPU0=100, CPU1=0, GPU0=0, GPU1=0)
+        reading = {'temperatures':dict(CPU0=40,CPU1=50,GPU0=60,GPU1=70),
+                   'sensors':[('cpu0',40),('cpu1',50),('gpu0',60),('gpu1',70)]}
+        with patch('ipmi_daemon.sample_temperatures', return_value=reading), patch('ipmi_daemon.save_json') as save, patch('ipmi_daemon.set_duty') as duty, patch('ipmi_daemon.ipmi', return_value='RPM'):
+            result = c.command({'action':'apply', 'points':DEFAULT['points'], 'weights':weights})
+        self.assertEqual(save.call_args.args[1]['weights'], weights)
+        self.assertEqual(result['weights'], weights)
+        self.assertEqual(result['policy_temperature'], 40)
+        duty.assert_called_once_with(42)
 
     def test_disabled_mode_does_not_override_automatic(self):
         c=self.controller();c.config['enabled']=False
